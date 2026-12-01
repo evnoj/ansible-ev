@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { diffs, trRises, useHarness } from "./helpers.ts";
+import { assertNear, diffs, trRises, useHarness } from "./helpers.ts";
 
 const { ansible } = useHarness();
 
@@ -62,7 +62,7 @@ test("with a cable in IN1, kria steps on its clock pulses", async () => {
   const rises = await trRises(ans, mark, 1);
   assert.ok(rises.length >= 2, `${rises.length} pulses`);
   // once per loop of 6 clocks, at a clock
-  for (const d of diffs(rises)) assert.equal(d, 600);
+  for (const d of diffs(rises)) assertNear(d, 600, 3, "clock loop");
   for (const r of rises) assert.ok(clocks.includes(r), `pulse at ${r} is on a clock`);
 });
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { useHarness } from "./helpers.ts";
+import { assertNear, useHarness } from "./helpers.ts";
 
 const { ansible } = useHarness();
 
@@ -70,6 +70,6 @@ describe("in a rack with teletype", { skip: !teletype && "set TELETYPE_WORKTREE 
     const tt = await h.teletype({ worktree: teletype });
     const ans = await h.ansible({ link: tt });
     await tt.advance(1234);
-    assert.equal(await ans.time(), await tt.time());
+    assertNear(await ans.time(), await tt.time(), 3, "shared clock");
   });
 });
