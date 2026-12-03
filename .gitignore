@@ -44,3 +44,7 @@ src/gitversion.c
 
 # Debug files
 *.dSYM/
+
+# emulator harness artifacts and per-user mise settings
+/build/
+mise.local.toml

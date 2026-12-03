@@ -81,12 +81,6 @@ test("the grid app is remembered across boots without a grid", async () => {
   const ans = await kria();
   await ans.longPressFront();
   assert.equal(await ans.mode(), "mp");
-  const nvram = `${process.env.AVR32_WORKTREE ?? process.cwd()}/.mp.nvram`;
-  await ans.nvramSave(nvram);
-  try {
-    const again = await ansible({ nvram });
-    assert.equal(await again.mode(), "mp");
-  } finally {
-    await import("node:fs").then((fs) => fs.rmSync(nvram, { force: true }));
-  }
+  const again = await ansible({ nvram: await ans.nvram() });
+  assert.equal(await again.mode(), "mp");
 });

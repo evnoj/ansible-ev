@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { AnsibleSession, LogEntry } from "../../harness/src/index.ts";
+import type { AnsibleInstance, LogEntry } from "../../harness/src/index.ts";
 
 export { useHarness } from "../../harness/src/index.ts";
 
@@ -15,7 +15,7 @@ export function assertNear(actual: number, expected: number, within = 3, what = 
 }
 
 // rising edges on a TR output since a log mark
-export async function trRises(s: AnsibleSession, mark: number, ch: number): Promise<number[]> {
+export async function trRises(s: AnsibleInstance, mark: number, ch: number): Promise<number[]> {
   const entries = await s.log(mark, ["tr"]);
   return entries.filter((e): e is Extract<LogEntry, { type: "tr" }> => e.type === "tr" && e.ch === ch && e.high).map((e) => e.t);
 }

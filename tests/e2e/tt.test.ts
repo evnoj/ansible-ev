@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import type { AnsibleInstance, TeletypeInstance } from "../../harness/src/index.ts";
 import { assertNear, useHarness } from "./helpers.ts";
 
-const { ansible } = useHarness();
+const useHarnessInstances = useHarness();
+const { ansible } = useHarnessInstances;
 
 // ansible's teletype ops, as teletype sends them (see ansible_tt.c)
 const II_TT = 0x20;
@@ -35,14 +39,22 @@ test("teletype can read a CV value back", async () => {
   assert.deepEqual([...(await ans.iiRead(II_TT, 2))], [0x20, 0x00]);
 });
 
-// a teletype emulator linked to ansible over i2c
-const teletype = process.env.TELETYPE_WORKTREE;
-describe("in a rack with teletype", { skip: !teletype && "set TELETYPE_WORKTREE to a teletype worktree" }, () => {
-  const h = useHarness({ worktrees: [teletype] });
+// a teletype in the same rack, linked to ansible over i2c. The teletype
+// firmware comes from the teletype/ submodule (mise run test builds it).
+const backend = process.env.AVR32_HARNESS_BACKEND === "avr32" ? "elf" : "native";
+const artifacts = process.env.AVR32_HARNESS_ARTIFACTS ?? "build/harness";
+const haveTeletype = existsSync(join(artifacts, `teletype.${backend}`));
+
+describe("in a rack with teletype", { skip: !haveTeletype && `no teletype.${backend} in ${artifacts}; run mise run build` }, () => {
+  const { rack } = useHarness();
+  // both modules powered on together, as in a case
+  const start = async () => {
+    const r = await rack([{ module: "teletype" }, { module: "ansible" }]);
+    return { rack: r, tt: r.instances[0] as TeletypeInstance, ans: r.instances[1] as AnsibleInstance };
+  };
 
   test("teletype's CV 5-8 and TR 5-8 drive ansible's outputs", async () => {
-    const tt = await h.teletype({ worktree: teletype });
-    const ans = await h.ansible({ link: tt });
+    const { tt, ans } = await start();
     await tt.command("CV 5 V 3");
     await tt.command("CV.SLEW 6 100");
     await tt.command("CV 6 V 5");
@@ -59,17 +71,25 @@ describe("in a rack with teletype", { skip: !teletype && "set TELETYPE_WORKTREE 
   });
 
   test("teletype reads ansible's CV", async () => {
-    const tt = await h.teletype({ worktree: teletype });
-    await h.ansible({ link: tt });
+    const { tt } = await start();
     await tt.command("CV 8 V 2");
     await tt.command("X CV 8");
     assert.equal((await tt.vars()).x, 3277);
   });
 
-  test("linked modules share a clock", async () => {
-    const tt = await h.teletype({ worktree: teletype });
-    const ans = await h.ansible({ link: tt });
-    await tt.advance(1234);
+  test("the modules of a rack share a clock", async () => {
+    const { rack: r, tt, ans } = await start();
+    await r.advance(1234);
     assertNear(await ans.time(), await tt.time(), 3, "shared clock");
+  });
+
+  test("an instance can join a running rack by name", async () => {
+    const { teletype, ansible } = useHarnessInstances;
+    const tt = await teletype({ rack: "late-join" });
+    const ans = await ansible({ rack: "late-join" });
+    assert.equal(ans.rack, tt.rack);
+    await tt.command("CV 5 V 1");
+    await ans.advance(50);
+    assert.ok(Math.abs((await ans.state()).cv[0] - 1) < 0.01);
   });
 });

@@ -4,3 +4,6 @@
 [submodule "harness"]
 	path = harness
 	url = https://github.com/evnoj/monome-avr32-test-harness.git
+[submodule "teletype"]
+	path = teletype
+	url = https://github.com/evnoj/teletype-ev.git

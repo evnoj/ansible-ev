@@ -1,10 +1,10 @@
 // kria with all four tracks playing triggers and notes on the internal clock,
 // plus grid key presses and page changes.
-// run with: harness/bin/avr32-harness.js perf tests/perf/kria-busy.ts [--baseline REF]
-import type { AnsibleSession, PerfScenario } from "../../harness/src/index.ts";
+// run with: mise run perf   (see tests/README.md)
+import type { AnsibleInstance, PerfScenario } from "../../harness/src/index.ts";
 
 export default {
-  async run(ans: AnsibleSession) {
+  async run(ans: AnsibleInstance) {
     await ans.grid.connect();
     // a trigger on every other step for each track
     for (let track = 0; track < 4; track++)
