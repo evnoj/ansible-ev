@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { AnsibleInstance, I2cTransfer, TeletypeInstance } from "../../harness/src/index.ts";
+import { teletypeScene as scene, type AnsibleInstance, type I2cTransfer, type TeletypeInstance } from "../../harness/src/index.ts";
 import { assertNear, useHarness } from "./helpers.ts";
 
 const II_TT = 0x20;
@@ -239,6 +239,201 @@ describe("a realistic i2c bus", { skip: !avr32 && "avr32 backend only: run mise 
       // ... and the transfer is longer by exactly that, plus half a bit to restart the clock each time
       near(read.end! - read.start, transferUs(2) + read.stretchUs + 2 * (BIT_US / 2), 0.01, "read duration");
       assert.equal((await tt.vars()).x, 3277);
+    });
+
+    test("a follower cut off mid-write stops acknowledging, and the leader stops", async () => {
+      const { bus, tt, ans } = await start();
+      // the address and two data bytes get through, then ansible is gone
+      await bus.i2cFault("disconnect", { instance: ans, afterBytes: 3 });
+      await tt.command("CV 5 V 3");
+      const [t] = await bus.i2cTransfers();
+      assert.deepEqual(t.data, [CV_SET, 0, 0x13], "the leader sends the byte that goes unanswered, and no more");
+      assert.deepEqual(t.acks, [true, true, false]);
+      assert.equal(t.stopped, true, "the leader ends the transfer with a STOP");
+      const sent = (await tt.log(0, ["ii_tx"])).pop()!;
+      assert.deepEqual([...(sent as any).data], [CV_SET, 0, 0x13], "teletype's log holds what went onto the wire");
+      near((await ans.state()).cv[0], 0, 0.01, "CV 1 was not set by half a message");
+      // both carry on once the wire is whole again
+      await bus.i2cClear();
+      await tt.command("CV 6 V 2");
+      await bus.advance(20);
+      near((await ans.state()).cv[1], 2, 0.01, "CV 2");
+      await assertHealthy(tt, ans);
+    });
+
+    test("SCL held low mid-transfer stretches it; both ends wait", async () => {
+      const { bus, tt, ans } = await start();
+      await bus.i2cFault("scl", { afterBytes: 3, forUs: 500 });
+      await tt.command("CV 5 V 3");
+      const [t] = await bus.i2cTransfers();
+      assert.deepEqual(t.data, [CV_SET, 0, 0x13, 0x33]);
+      assert.deepEqual(t.acks, [true, true, true, true]);
+      const held = t.end! - t.start - transferUs(4);
+      assert.ok(held > 450 && held <= 501, `the transfer took ${held} us longer than it would have`);
+      await bus.advance(20);
+      near((await ans.state()).cv[0], 3, 0.01, "CV 1");
+      await assertHealthy(tt, ans);
+    });
+
+    for (const line of ["scl", "sda"] as const) {
+      // Observed, not specified: teletype's driver gives up waiting after
+      // 10000 polls (about 3 ms) and the op is dropped as far as the script can
+      // tell, but the peripheral still holds the byte and sends the message
+      // when the line is released.
+      test(`${line.toUpperCase()} stuck low: nothing moves, teletype stays alive, and recovers on release`, async () => {
+        const { bus, tt, ans } = await start();
+        await bus.i2cFault(line);
+        await tt.command("CV 5 V 3");
+        await bus.advance(100);
+        assert.deepEqual(await bus.i2cTransfers(), [], "nothing can start on a stuck bus");
+        near((await ans.state()).cv[0], 0, 0.01, "CV 1");
+        await tt.command("X 7");
+        assert.equal((await tt.vars()).x, 7, "teletype still runs commands");
+        await bus.i2cClear();
+        await bus.advance(20);
+        const [late] = await bus.i2cTransfers();
+        assert.deepEqual(late.data, [CV_SET, 0, 0x13, 0x33], "the message goes out when the line is released");
+        near((await ans.state()).cv[0], 3, 0.01, "CV 1, late");
+        await tt.command("CV 6 V 2");
+        await bus.advance(20);
+        near((await ans.state()).cv[1], 2, 0.01, "CV 2: the bus works again");
+        await assertHealthy(tt, ans);
+      });
+    }
+  });
+
+  // tier 3: more than one leader
+  describe("two leaders", { skip: !haveTeletype && `no teletype.elf in ${artifacts}; run mise run build` }, () => {
+    // Two teletypes powered on together run cycle for cycle alike, so their
+    // metronomes (1 s by default) fire in the same instant and both drivers
+    // issue a START together.
+    const twoTeletypes = async (a: string, b: string) => {
+      const r = await rack(
+        [
+          { module: "teletype", scene: scene({ M: [a] }) },
+          { module: "teletype", scene: scene({ M: [b] }) },
+          { module: "ansible" },
+        ],
+        { i2c: "realistic" },
+      );
+      const [ta, tb, ans] = r.instances as [TeletypeInstance, TeletypeInstance, AnsibleInstance];
+      return { bus: r, ta: await probed(ta), tb: await probed(tb), ans: await probed(ans) };
+    };
+
+    test("leaders that start together arbitrate: the one sending 1 against 0 backs off", async () => {
+      const { bus, ta, tb, ans } = await twoTeletypes("CV 5 V 1", "CV 5 V 2");
+      await bus.advance(1100);
+      const [t] = await bus.i2cTransfers();
+      assert.deepEqual([...t.leaders].sort(), [ta.id, tb.id].sort(), "both started in the same instant");
+      // same address, same first two bytes; then 0x06 against 0x0c
+      assert.deepEqual(t.data, [CV_SET, 0, 0x06, 0x66], "the winner's message is undisturbed");
+      assert.deepEqual(t.lost, [tb.id]);
+      const lost = t.entries.find((e) => e.type === "arblst")!;
+      assert.equal(lost.type === "arblst" && lost.bit, 4, "0x06 and 0x0c first differ at bit 4");
+      // that bit is sampled half a bit into its period
+      near(lost.t - t.byteTimes[2], 4 * BIT_US + BIT_US / 2, 0.01, "when arbitration was lost");
+      near(t.end! - t.start, transferUs(4), 0.01, "the winner is not slowed");
+      await bus.advance(20);
+      near((await ans.state()).cv[0], 1, 0.01, "ansible got the winner's value");
+      await assertHealthy(ta, tb, ans);
+    });
+
+    // Scripts of different length reach the driver a few cycles apart. Within
+    // the START hold time (1 us) the two still collide; otherwise the second
+    // finds the bus busy. Which one happens depends on the firmware build, so
+    // this accepts both and checks each for what the wire must do.
+    test("different addresses: the lower one wins a collision; a leader that finds the bus busy waits", async () => {
+      const { bus, ta, tb } = await twoTeletypes("CV 5 V 1", "JF.TR 1 1");
+      await bus.advance(1100);
+      const ts = await bus.i2cTransfers();
+      if (ts[0].leaders.length === 2) {
+        assert.equal(ts[0].addr, II_TT);
+        assert.deepEqual(ts[0].lost, [tb.id], "0x70 loses to 0x20");
+        const lost = ts[0].entries.find((e) => e.type === "arblst")!;
+        assert.equal(lost.type === "arblst" && lost.bit, 0, "at the first address bit");
+      } else {
+        assert.equal(ts.length, 2, "both messages were sent");
+        assert.deepEqual(ts.map((t) => t.leaders[0]).sort(), [ta.id, tb.id].sort());
+        const gap = ts[1].start - ts[0].end!;
+        // bus free time, then the START hold
+        near(gap, BIT_US, 0.01, "the second START follows the first STOP as closely as the bus allows");
+        assert.deepEqual(ts.flatMap((t) => t.lost), []);
+      }
+      await assertHealthy(ta, tb);
+    });
+
+    // FINDING (harness/avr32emu/BUGS.md, "i2c"): the ASF TWI driver ignores
+    // ARBLST. After losing arbitration its twi_busy flag is never cleared, so
+    // every later transfer fails with TWI_BUSY after a 3 ms wait: the module's
+    // i2c is dead until it is power cycled. This asserts what happens.
+    test("a teletype that lost arbitration never sends again (finding)", async () => {
+      const { bus, ta, tb } = await twoTeletypes("CV 5 V 1", "CV 5 V 2");
+      await bus.advance(1100);
+      const mark = await bus.i2cMark();
+      await bus.advance(3000);
+      const later = await bus.i2cTransfers(mark);
+      assert.equal(later.length, 3, "three more ticks");
+      for (const t of later) assert.deepEqual(t.leaders, [ta.id], "only the winner still leads");
+      assert.equal((await tb.log(0, ["ii_tx"])).length, 1);
+    });
+    test.todo("a teletype that lost arbitration retries, or at least sends its next message");
+
+    test("teletype and ansible leading at once arbitrate, and ansible's i2c dies of it (finding)", async () => {
+      // ansible leads when one of its i2c followers is switched on: here just
+      // friends, at 0x70, played by kria's first track
+      const preset = await (await ansible()).presetDump();
+      preset.meta.followers[0].active = true;
+      const r = await rack(
+        [
+          { module: "teletype", scene: scene({ "1": ["CV 5 V 1"] }) },
+          { module: "ansible", preset },
+        ],
+        { i2c: "realistic" },
+      );
+      const [tt, ans] = [await probed(r.instances[0] as TeletypeInstance), await probed(r.instances[1] as AnsibleInstance)];
+      await ans.grid.connect();
+      await r.advance(300);
+      await ans.patchIn1(true);
+      for (let x = 0; x < 16; x++) await ans.grid.press(x, 0);
+      await r.advance(300);
+
+      // each alone: a clock into ansible sends a note to just friends, a
+      // trigger into teletype runs script 1. Nobody is at either address.
+      let mark = await r.i2cMark();
+      await ans.trigger(1);
+      await r.advance(20);
+      await tt.trigger(1);
+      await r.advance(20);
+      const alone = await r.i2cTransfers(mark);
+      assert.deepEqual(alone.map((t) => [t.leaders[0], t.addr, t.addrAck]), [[ans.id, 0x70, false], [tt.id, II_TT, false]]);
+
+      // together: hold SCL for a millisecond so that both are waiting, then let go
+      mark = await r.i2cMark();
+      await r.i2cFault("scl");
+      await tt.trIn(1, true);
+      await ans.trIn(1, true);
+      await r.advance(1);
+      await r.i2cClear();
+      await r.advance(20);
+      await tt.trIn(1, false);
+      await ans.trIn(1, false);
+      const [t] = await r.i2cTransfers(mark);
+      assert.deepEqual([...t.leaders].sort(), [tt.id, ans.id].sort());
+      assert.equal(t.addr, II_TT, "teletype's lower address wins");
+      assert.deepEqual(t.lost, [ans.id]);
+
+      // FINDING: as for teletype, ansible's driver never recovers
+      mark = await r.i2cMark();
+      for (let i = 0; i < 3; i++) {
+        await ans.trigger(1);
+        await r.advance(20);
+        await tt.trigger(1);
+        await r.advance(20);
+      }
+      const later = await r.i2cTransfers(mark);
+      assert.equal(later.length, 3);
+      for (const x of later) assert.deepEqual(x.leaders, [tt.id], "only teletype still leads");
+      await assertHealthy(tt, ans);
     });
   });
 });
