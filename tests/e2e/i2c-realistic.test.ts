@@ -1,0 +1,244 @@
+// The realistic i2c bus (harness/avr32emu/I2C.md): the rack's bus behaves like
+// the wire. Only the avr32 backend has a TWI peripheral to be realistic about,
+// so everything but the first test is skipped on the native backend.
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import type { AnsibleInstance, I2cTransfer, TeletypeInstance } from "../../harness/src/index.ts";
+import { assertNear, useHarness } from "./helpers.ts";
+
+const II_TT = 0x20;
+const CV_SET = 0x06;
+const TR_SET = 0x01;
+const CV_GET = 0x86;
+
+const avr32 = process.env.AVR32_HARNESS_BACKEND === "avr32";
+const artifacts = process.env.AVR32_HARNESS_ARTIFACTS ?? "build/harness";
+const haveTeletype = existsSync(join(artifacts, "teletype.elf"));
+
+// The firmware asks for 100 kHz but hands the driver the crystal's 12 MHz as
+// the peripheral clock, which really runs at 60 MHz: CWGR = 0x3838 gives a
+// 2 us bit, 500 kHz. A byte with its ACK is 9 bits.
+const BIT_US = 2;
+const BYTE_US = 9 * BIT_US;
+// from the end of the START hold to the STOP, for a transfer of n data bytes
+const transferUs = (n: number) => (9 * (n + 1) + 1) * BIT_US;
+
+const near = (actual: number, expected: number, within: number, what: string) =>
+  assert.ok(Math.abs(actual - expected) <= within, `${what}: ${actual} is not within ${within} of ${expected}`);
+
+describe("a realistic i2c bus needs the avr32 backend", { skip: avr32 && "this is the native backend's refusal" }, () => {
+  const { harness } = useHarness();
+  test("a native build cannot join one, and the error says why", async () => {
+    await assert.rejects(
+      harness().rack([{ module: "ansible" }], { i2c: "realistic" }),
+      /realistic i2c bus.*avr32 backend.*native build/s,
+    );
+  });
+});
+
+describe("a realistic i2c bus", { skip: !avr32 && "avr32 backend only: run mise run test:avr32" }, () => {
+  const { rack, ansible, teletype, harness } = useHarness();
+
+  const probed = async <T extends { exec(...c: string[]): Promise<unknown> }>(i: T): Promise<T> => {
+    await i.exec("probe 1");
+    return i;
+  };
+  // no CPU exception, no dropped event: the firmware survived what the bus did
+  const assertHealthy = async (...is: { exec(...c: string[]): Promise<any[]>; id: string }[]) => {
+    for (const i of is) {
+      const [p] = await i.exec("probes");
+      assert.deepEqual(p.counts, { exception: 0, null_access: 0, div_zero: 0, event_drop: 0 }, `probes of ${i.id}`);
+    }
+  };
+
+  describe("the harness as the leader", () => {
+    const start = async () => {
+      const ans = await probed(await ansible({ i2c: "realistic" }));
+      return { ans, bus: await harness().attachRack(ans.rack) };
+    };
+
+    test("i2c commands set CV and TR outputs", async () => {
+      const { ans, bus } = await start();
+      assert.equal(bus.i2c, "realistic");
+      assert.ok(await ans.iiWrite(II_TT, [CV_SET, 0, 0x13, 0x33]));
+      assert.ok(await ans.iiWrite(II_TT, [TR_SET, 3, 1]));
+      await ans.advance(10);
+      const st = await ans.state();
+      near(st.cv[0], 3, 0.01, "CV 1");
+      assert.equal(st.tr[3], true);
+      await assertHealthy(ans);
+    });
+
+    test("a CV value can be read back", async () => {
+      const { ans } = await start();
+      await ans.iiWrite(II_TT, [CV_SET, 1, 0x20, 0x00]);
+      await ans.advance(10);
+      await ans.iiWrite(II_TT, [CV_GET, 1]);
+      assert.deepEqual([...(await ans.iiRead(II_TT, 2))], [0x20, 0x00]);
+    });
+
+    test("an address nobody has is not acknowledged", async () => {
+      const { ans, bus } = await start();
+      assert.equal(await ans.iiWrite(0x31, [1, 2, 3]), false);
+      const [t] = await bus.i2cTransfers();
+      assert.equal(t.addr, 0x31);
+      assert.equal(t.addrAck, false);
+      assert.deepEqual(t.data, [], "no data follows an address nobody answered");
+      assert.deepEqual(t.leaders, ["harness"]);
+    });
+  });
+
+  describe("two ansibles at the same address", () => {
+    const start = async () => {
+      const r = await rack([{ module: "ansible" }, { module: "ansible" }], { i2c: "realistic" });
+      const [a, b] = r.instances as AnsibleInstance[];
+      return { bus: r, a: await probed(a), b: await probed(b) };
+    };
+
+    test("both acknowledge and both act on a write", async () => {
+      const { bus, a, b } = await start();
+      assert.ok(await a.iiWrite(II_TT, [CV_SET, 0, 0x13, 0x33]));
+      await bus.advance(10);
+      const [t] = await bus.i2cTransfers();
+      assert.deepEqual([...t.by].sort(), [a.id, b.id].sort());
+      near((await a.state()).cv[0], 3, 0.01, "first ansible's CV 1");
+      near((await b.state()).cv[0], 3, 0.01, "second ansible's CV 1");
+      await assertHealthy(a, b);
+    });
+
+    test("a read returns the wired-AND of what they send", async () => {
+      const { bus, a, b } = await start();
+      // give them different values by cutting each off the wire in turn
+      await bus.i2cFault("disconnect", { instance: b });
+      await a.iiWrite(II_TT, [CV_SET, 0, 0x0f, 0xf0]);
+      await bus.i2cClear("disconnect", { instance: b });
+      await bus.i2cFault("disconnect", { instance: a });
+      await a.iiWrite(II_TT, [CV_SET, 0, 0x33, 0x3c]);
+      await bus.i2cClear();
+      await bus.advance(10);
+      near((await a.state()).cv[0], (0x0ff0 * 10) / 16384, 0.01, "first ansible's CV 1");
+      near((await b.state()).cv[0], (0x333c * 10) / 16384, 0.01, "second ansible's CV 1");
+      await a.iiWrite(II_TT, [CV_GET, 0]);
+      assert.deepEqual([...(await a.iiRead(II_TT, 2))], [0x0f & 0x33, 0xf0 & 0x3c]);
+      await assertHealthy(a, b);
+    });
+
+    test("a general call reaches every follower", async () => {
+      const { bus, a, b } = await start();
+      assert.ok(await a.iiWrite(0, [CV_SET, 2, 0x13, 0x33]), "address 0 is acknowledged");
+      await bus.advance(10);
+      const [t] = await bus.i2cTransfers();
+      assert.equal(t.addr, 0);
+      assert.deepEqual([...t.by].sort(), [a.id, b.id].sort());
+      // the ASF follower handler treats the general call as a write to itself
+      near((await a.state()).cv[2], 3, 0.01, "first ansible's CV 3");
+      near((await b.state()).cv[2], 3, 0.01, "second ansible's CV 3");
+    });
+  });
+
+  describe("with teletype", { skip: !haveTeletype && `no teletype.elf in ${artifacts}; run mise run build` }, () => {
+    const start = async () => {
+      const r = await rack([{ module: "teletype" }, { module: "ansible" }], { i2c: "realistic" });
+      const [tt, ans] = [r.instances[0] as TeletypeInstance, r.instances[1] as AnsibleInstance];
+      return { bus: r, tt: await probed(tt), ans: await probed(ans) };
+    };
+    const last = (ts: I2cTransfer[]) => ts[ts.length - 1];
+
+    // the routed mode's rack tests (tt.test.ts), on the wire
+    test("teletype's CV 5-8 and TR 5-8 drive ansible's outputs", async () => {
+      const { tt, ans } = await start();
+      await tt.command("CV 5 V 3");
+      await tt.command("CV.SLEW 6 100");
+      await tt.command("CV 6 V 5");
+      await tt.command("TR.TIME 7 50");
+      const mark = (await ans.state()).logSeq;
+      await tt.command("TR.P 7");
+      await ans.advance(200);
+      const st = await ans.state();
+      near(st.cv[0], 3, 0.01, "CV 1");
+      near(st.cv[1], 5, 0.01, "CV 2");
+      const edges = (await ans.log(mark, ["tr"])).filter((e) => e.type === "tr" && e.ch === 3);
+      assert.equal(edges.length, 2);
+      assertNear(edges[1].t - edges[0].t, 50, 1, "TR pulse");
+      await assertHealthy(tt, ans);
+    });
+
+    test("teletype reads ansible's CV", async () => {
+      const { tt, ans } = await start();
+      await tt.command("CV 8 V 2");
+      await tt.command("X CV 8");
+      assert.equal((await tt.vars()).x, 3277);
+      await assertHealthy(tt, ans);
+    });
+
+    test("the modules of a rack share a clock", async () => {
+      const { bus, tt, ans } = await start();
+      await bus.advance(1234);
+      assertNear(await ans.time(), await tt.time(), 3, "shared clock");
+    });
+
+    test("an instance can join a running rack by name, but not change its mode", async () => {
+      const tt = await teletype({ rack: "late-join-wire", i2c: "realistic" });
+      const ans = await ansible({ rack: "late-join-wire" });
+      assert.equal(ans.rack, tt.rack);
+      assert.equal((await harness().attachRack(tt.rack)).i2c, "realistic");
+      await tt.command("CV 5 V 1");
+      await ans.advance(50);
+      near((await ans.state()).cv[0], 1, 0.01, "CV 1");
+      await assert.rejects(ansible({ rack: "late-join-wire", i2c: "routed" }), /realistic i2c bus; the mode is fixed/);
+    });
+
+    // tier 1: broadcast and byte time
+    test("every member sees an address; only the one that has it answers", async () => {
+      const { bus, tt, ans } = await start();
+      await tt.command("CV 5 V 3");
+      const t = last(await bus.i2cTransfers());
+      assert.deepEqual(t.leaders, [tt.id]);
+      assert.equal(t.addr, II_TT);
+      assert.deepEqual(t.by, [ans.id]);
+      // just friends listens on 0x70, and there is none here
+      const mark = await bus.i2cMark();
+      await tt.command("JF.TR 1 1");
+      const [jf] = await bus.i2cTransfers(mark);
+      assert.equal(jf.addr, 0x70);
+      assert.equal(jf.addrAck, false);
+      assert.deepEqual(jf.data, []);
+      await assertHealthy(tt, ans);
+    });
+
+    test("a transfer takes the time the bit rate says", async () => {
+      const { bus, tt } = await start();
+      await tt.command("CV 5 V 3");
+      const t = last(await bus.i2cTransfers());
+      assert.deepEqual(t.data, [CV_SET, 0, 0x13, 0x33]);
+      for (let i = 1; i < t.byteTimes.length; i++) near(t.byteTimes[i] - t.byteTimes[i - 1], BYTE_US, 0.01, `byte ${i}`);
+      near(t.end! - t.start, transferUs(4), 0.01, "START to STOP");
+      assert.equal(t.stretchUs, 0);
+    });
+
+    // tier 2: byte-level exchange and clock stretching
+    test("a follower stretches the clock until its handler has answered, and the leader waits", async () => {
+      const { bus, tt, ans } = await start();
+      await tt.command("CV 8 V 2");
+      const mark = await bus.i2cMark();
+      await tt.command("X CV 8");
+      const [write, read] = await bus.i2cTransfers(mark);
+      assert.deepEqual(write.data, [CV_GET, 3]);
+      assert.equal(read.read, true);
+      assert.deepEqual(read.data, [0x0c, 0xcd]);
+      assert.deepEqual(read.acks, [true, false], "the leader acknowledges all but the last byte");
+      // each byte waits for ansible's interrupt handler to load it
+      const stretches = read.entries.filter((e) => e.type === "stretch");
+      assert.equal(stretches.length, 2);
+      for (const s of stretches) {
+        assert.equal(s.type === "stretch" && s.instance, ans.id);
+        assert.ok(s.type === "stretch" && s.us > 0.5 && s.us < 20, `stretch of ${JSON.stringify(s)}`);
+      }
+      // ... and the transfer is longer by exactly that, plus half a bit to restart the clock each time
+      near(read.end! - read.start, transferUs(2) + read.stretchUs + 2 * (BIT_US / 2), 0.01, "read duration");
+      assert.equal((await tt.vars()).x, 3277);
+    });
+  });
+});
