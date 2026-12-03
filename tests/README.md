@@ -24,6 +24,15 @@ a few minutes.
   grid LEDs and the preset JSON. Add tests here when changing behavior.
 - `e2e/tt.test.ts` also runs ansible in a rack with an emulated teletype, linked over
   i2c. The teletype firmware comes from the `teletype/` submodule.
+- `e2e/i2c-realistic.test.ts` runs racks whose i2c bus behaves like the wire
+  (`{ i2c: "realistic" }`, see the harness README and `harness/avr32emu/I2C.md`):
+  byte timing, clock stretching, a general call, two ansibles at one address,
+  NACKs, stuck lines, and two leaders arbitrating, including ansible as a
+  leader next to teletype. It needs the real firmware's TWI driver, so it only
+  runs under `mise run test:avr32`; on the native backend one test checks that
+  the mode is refused. Tests marked "(finding)" assert what the firmware does
+  today where that is a bug (`harness/avr32emu/BUGS.md`, "i2c"); the `todo`
+  next to them says what it should do.
 - `perf/`: scenarios for `mise run perf`, which reports deterministic instruction
   counts on the native backend.
 
