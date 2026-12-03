@@ -1,7 +1,7 @@
 # ansible tests
 
 End-to-end tests run the firmware in an emulator, through the TypeScript API of the
-[monome-avr32-test-harness](../harness/README.md) submodule.
+[avr32-emulator-harness](../harness/README.md) submodule.
 
 ```sh
 mise run test          # build what is needed, then run tests/e2e/*.test.ts
