@@ -33,6 +33,11 @@ a few minutes.
   the mode is refused. Tests marked "(finding)" assert what the firmware does
   today where that is a bug (`harness/avr32emu/BUGS.md`, "i2c"); the `todo`
   next to them says what it should do.
+- `e2e/i2c-whimsical.test.ts` runs ansible as an i2c leader with a real Just
+  Friends: the vendor image on the harness's model of its board. It is skipped
+  unless `build/harness/justfriends.elf` exists; that artifact is packed from
+  the image by `harness/tools/pack-arm-image.mjs` (`harness/armemu/README.md`),
+  which this repo does not do because it does not hold the image.
 - `perf/`: scenarios for `mise run perf`, which reports deterministic instruction
   counts on the native backend.
 
