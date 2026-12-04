@@ -53,6 +53,34 @@ describe("ansible leading Just Friends", { skip }, () => {
     assert.equal((await jf.exec("probes"))[0].counts.exception, 0);
   });
 
+  // Just Friends gives a new note to a free voice, and a voice is freed only by
+  // its note-off. kria works a note's length out from the time since the clock
+  // before, so the first note after a pause is long, and the next step used to
+  // cancel its note-off: one voice fewer in the rotation after every pause.
+  test("every note is released when the clock pauses and resumes", async () => {
+    const { bus, ans } = await start("routed");
+    const mark = (await ans.state()).logSeq;
+    for (let burst = 0; burst < 3; burst++) {
+      for (let i = 0; i < 6; i++) {
+        await ans.trigger(1);
+        await bus.advance(90);
+      }
+      await bus.advance(3000);
+    }
+    const notes = (await ans.log(mark, ["ii_tx"])).filter((e: any) => e.type === "ii_tx" && e.addr === JF && e.data[0] === 9);
+    const held: number[] = [];
+    for (const e of notes as any[]) {
+      const pitch = (e.data[1] << 8) | e.data[2];
+      if (e.data[3] || e.data[4]) held.push(pitch);
+      else {
+        assert.ok(held.includes(pitch), "a note-off names a pitch that is sounding");
+        held.splice(held.indexOf(pitch), 1);
+      }
+    }
+    assert.equal(notes.length, 36, "18 notes, each with its note-off");
+    assert.deepEqual(held, []);
+  });
+
   test("on a realistic bus Just Friends answers ansible's driver", { skip: !avr32 && "avr32 backend only" }, async () => {
     const { bus, ans, jf } = await start("realistic");
     const mark = await bus.i2cMark();

@@ -34,23 +34,46 @@ static void ii_init_jf(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 	i2c_leader_tx(follower->addr, d, 2);
 }
 
+// Polyphonic allocation: Just Friends frees a voice only on a note-off that
+// names the pitch the note was started with, and gives new notes to free
+// voices only. What each track has sounding there is kept here, so the off
+// names that pitch whatever the track's pitch is by then, and a note whose off
+// was never sent (the track played again first) or did not go out (bus busy)
+// is released before the track's next note.
+#define JF_TRACKS 4
+static volatile bool jf_held[JF_TRACKS];
+static uint16_t jf_held_pitch[JF_TRACKS];
+
+static void jf_release(i2c_follower_t* follower, uint8_t track) {
+	if (track >= JF_TRACKS || !jf_held[track]) return;
+	uint16_t pitch = jf_held_pitch[track];
+	uint8_t d[5] = { JF_NOTE, pitch >> 8, pitch & 0xFF, 0, 0 };
+	if (i2c_leader_tx(follower->addr, d, 5) == 0) jf_held[track] = false;
+}
+
 static void ii_tr_jf(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 	uint8_t d[6] = { 0 };
 	uint8_t l = 0;
 	uint16_t pitch = ET[outputs[track].semitones];
+	if (follower->active_mode == 0) {
+		jf_release(follower, track);
+		if (!state) return;
+		uint16_t vel = aux_to_vel(aux_param[0][track]);
+		d[0] = JF_NOTE;
+		d[1] = pitch >> 8;
+		d[2] = pitch & 0xFF;
+		d[3] = vel >> 8;
+		d[4] = vel & 0xFF;
+		if (i2c_leader_tx(follower->addr, d, 5) == 0 && track < JF_TRACKS) {
+			jf_held_pitch[track] = pitch;
+			jf_held[track] = true;
+		}
+		return;
+	}
 	if (state) {
 		// map from 1-320 range of duration param to V 2 - V 5 for velocity control
 		uint16_t vel = aux_to_vel(aux_param[0][track]);
 		switch (follower->active_mode) {
-			case 0: { // polyphonically allocated
-				d[0] = JF_NOTE;
-				d[1] = pitch >> 8;
-				d[2] = pitch & 0xFF;
-				d[3] = vel >> 8;
-				d[4] = vel & 0xFF;
-				l = 5;
-				break;
-			}
 			case 1: { // tracks to first 4 voices
 				d[0] = JF_VOX;
 				d[1] = track + 1;
@@ -75,21 +98,10 @@ static void ii_tr_jf(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 		}
 	}
 	else {
-		if (follower->active_mode == 0) {
-			d[0] = JF_NOTE;
-			d[1] = pitch >> 8;
-			d[2] = pitch & 0xFF;
-			d[3] = 0;
-			d[4] = 0;
-			l = 5;
-		}
-		else
-		{
-			d[0] = JF_TR;
-			d[1] = track + 1;
-			d[2] = 0;
-			l = 3;
-		}
+		d[0] = JF_TR;
+		d[1] = track + 1;
+		d[2] = 0;
+		l = 3;
 	}
 	if (l > 0) {
 		i2c_leader_tx(follower->addr, d, l);
