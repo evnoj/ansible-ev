@@ -81,6 +81,46 @@ describe("ansible leading Just Friends", { skip }, () => {
     assert.deepEqual(held, []);
   });
 
+  // Just Friends keeps a voice busy until it is told the note has ended, and
+  // each of ansible's modes ends notes with a different message. Voices left
+  // busy by one mode were lost to "polyphonic" in the next, so a change of mode
+  // sends JF.VOX 0 0 0: all gates low, all voices free, pitches untouched.
+  test("changing the Just Friends mode, or switching it on, frees its voices", async () => {
+    const { bus, ans } = await start("routed");
+    const FREE = [8, 0, 0, 0, 0, 0];
+    const sent = async (act: () => Promise<void>) => {
+      const mark = (await ans.state()).logSeq;
+      await act();
+      await bus.advance(60);
+      return (await ans.log(mark, ["ii_tx"])).filter((e: any) => e.type === "ii_tx" && e.addr === JF).map((e: any) => [...e.data].join(" "));
+    };
+    const count = (msgs: string[]) => msgs.filter((m) => m === FREE.join(" ")).length;
+    await ans.pressButton("front"); // the preset page, where the followers are
+
+    await ans.grid.press(5, 2); // just friends off
+    const on = await sent(() => ans.grid.press(5, 2));
+    assert.equal(count(on), 1, "once when it is switched on");
+    assert.ok(on.indexOf("6 1") < on.indexOf(FREE.join(" ")), "after JF.MODE 1, or just friends ignores it");
+
+    await ans.grid.key(5, 7, true); // its settings: hold the modifier and pick it
+    await bus.advance(40);
+    await ans.grid.press(5, 2);
+    await ans.grid.key(5, 7, false);
+    await bus.advance(40);
+
+    const toVoices = await sent(() => ans.grid.press(13, 0));
+    assert.equal(count(toVoices), 1, "once, though the mode is set for each of the four tracks");
+    assert.equal(count(await sent(() => ans.grid.press(13, 0))), 0, "not when the mode stays");
+
+    const toEnvelopes = await sent(() => ans.grid.press(14, 0));
+    assert.equal(count(toEnvelopes), 1);
+    assert.ok(toEnvelopes.indexOf(FREE.join(" ")) < toEnvelopes.indexOf("6 0"), "before JF.MODE 0");
+
+    const toPoly = await sent(() => ans.grid.press(12, 0));
+    assert.equal(count(toPoly), 1);
+    assert.ok(toPoly.indexOf("6 1") < toPoly.indexOf(FREE.join(" ")), "after JF.MODE 1");
+  });
+
   test("on a realistic bus Just Friends answers ansible's driver", { skip: !avr32 && "avr32 backend only" }, async () => {
     const { bus, ans, jf } = await start("realistic");
     const mark = await bus.i2cMark();

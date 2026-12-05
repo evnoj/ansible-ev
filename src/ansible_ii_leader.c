@@ -10,6 +10,21 @@ static uint16_t aux_to_vel(uint16_t aux) {
 	return aux * 23 + 816;
 }
 
+#define JF_TRACKS 4
+static volatile bool jf_held[JF_TRACKS];
+static uint16_t jf_held_pitch[JF_TRACKS];
+
+// JF.VOX with voice 0 and level 0: every voice's gate goes low and every voice
+// is free for JF.NOTE again; pitches stay. Just Friends keeps a voice that was
+// started with JF.VOX or JF.NOTE busy until it is told otherwise, and each of
+// the modes here ends notes differently, so this is sent when the mode changes.
+// Just Friends only takes it while its own ii mode (JF.MODE) is on.
+static void jf_free_voices(i2c_follower_t* follower) {
+	uint8_t d[6] = { JF_VOX, 0, 0, 0, 0, 0 };
+	i2c_leader_tx(follower->addr, d, 6);
+	for (uint8_t i = 0; i < JF_TRACKS; i++) jf_held[i] = false;
+}
+
 static void ii_init_jf(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 	uint8_t d[4] = { 0 };
 
@@ -32,6 +47,9 @@ static void ii_init_jf(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 	d[0] = JF_MODE;
 	d[1] = state;
 	i2c_leader_tx(follower->addr, d, 2);
+
+	// called once per track; once is enough
+	if (state && track == 0) jf_free_voices(follower);
 }
 
 // Polyphonic allocation: Just Friends frees a voice only on a note-off that
@@ -40,10 +58,6 @@ static void ii_init_jf(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 // names that pitch whatever the track's pitch is by then, and a note whose off
 // was never sent (the track played again first) or did not go out (bus busy)
 // is released before the track's next note.
-#define JF_TRACKS 4
-static volatile bool jf_held[JF_TRACKS];
-static uint16_t jf_held_pitch[JF_TRACKS];
-
 static void jf_release(i2c_follower_t* follower, uint8_t track) {
 	if (track >= JF_TRACKS || !jf_held[track]) return;
 	uint16_t pitch = jf_held_pitch[track];
@@ -122,8 +136,12 @@ static void ii_mode_jf(i2c_follower_t* follower, uint8_t track, uint8_t mode) {
 	uint8_t d[4] = { 0 };
 
 	if (mode > follower->ops->mode_ct) return;
+	// called once per enabled track: only the first call sees a change
+	bool changed = mode != follower->active_mode;
 	follower->active_mode = mode;
 	if (mode == 2) {
+		if (changed) jf_free_voices(follower);
+
 		d[0] = JF_MODE;
 		d[1] = 0;
 		i2c_leader_tx(follower->addr, d, 2);
@@ -140,6 +158,8 @@ static void ii_mode_jf(i2c_follower_t* follower, uint8_t track, uint8_t mode) {
 		d[0] = JF_MODE;
 		d[1] = 1;
 		i2c_leader_tx(follower->addr, d, 2);
+
+		if (changed) jf_free_voices(follower);
 	}
 }
 
