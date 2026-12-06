@@ -3,7 +3,7 @@
 	url = https://github.com/monome/libavr32.git
 [submodule "harness"]
 	path = harness
-	url = https://github.com/evnoj/avr32-emulator-harness.git
+	url = https://github.com/evnoj/modulemu-harness.git
 [submodule "teletype"]
 	path = teletype
 	url = https://github.com/evnoj/teletype-ev.git
