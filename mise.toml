@@ -10,30 +10,25 @@
 #   CONTAINER_TOOL = "podman"
 
 [env]
-AVR32_HARNESS_ARTIFACTS = "{{config_root}}/build/harness"
+MODULEMU_ARTIFACTS = "{{config_root}}/build/harness"
 
 [tasks."setup:submodules"]
-description = "Check out libavr32, the harness, and teletype (for the rack tests)"
-# Only what isn't checked out yet: updating an initialized submodule would reset
-# one you had moved on purpose. teletype needs its own libavr32 but not its own
-# copy of the harness, which is marked so a recursive update skips it too.
-run = """
-for m in libavr32 harness teletype; do [ -e $m/.git ] || git submodule update --init $m; done
-[ -e teletype/libavr32/.git ] || git -C teletype submodule update --init libavr32
-git -C teletype config submodule.harness.update none
-"""
+description = "Check out the libavr32 and harness submodules"
+# only what isn't checked out yet: updating an initialized submodule would
+# reset one you had moved on purpose
+run = "for m in libavr32 harness; do [ -e $m/.git ] || git submodule update --init $m; done"
 sources = [".gitmodules"]
-outputs = ["libavr32/.git", "harness/.git", "teletype/.git", "teletype/libavr32/.git"]
+outputs = ["libavr32/.git", "harness/.git"]
 
 [tasks."build:native"]
-description = "Build ansible and teletype for the harness's native backend (build/harness/*.native)"
+description = "Build the firmware for the harness's native backend (build/harness/ansible.native)"
 depends = ["setup:submodules"]
-run = ["make harness-native", "make harness-teletype-native"]
+run = "make harness-native"
 
 [tasks."build:elf"]
-description = "Build the real AVR32 firmware of ansible and teletype (build/harness/*.elf)"
+description = "Build the real AVR32 firmware for the harness's avr32 backend (build/harness/ansible.elf)"
 depends = ["setup:submodules"]
-run = ["make harness-elf", "make harness-teletype-elf"]
+run = "make harness-elf"
 
 [tasks.build]
 description = "Build everything the harness can run"
@@ -45,20 +40,20 @@ depends = ["build:native"]
 run = "node --test --test-concurrency=4 tests/e2e/*.test.ts"
 
 [tasks."test:avr32"]
-description = "End-to-end tests on the real AVR32 binaries (slower, hardware-faithful; use to confirm)"
+description = "End-to-end tests on the real AVR32 binary (slower, hardware-faithful; use to confirm)"
 depends = ["build:elf"]
-env = { AVR32_HARNESS_BACKEND = "avr32" }
+env = { MODULEMU_BACKEND = "avr32" }
 run = "node --test --test-concurrency=4 tests/e2e/*.test.ts"
 
 [tasks.harness]
 description = "The harness CLI, e.g. mise run harness -- start ansible"
-run = "node harness/bin/avr32-harness.js"
+run = "node harness/bin/modulemu.js"
 
 [tasks."harness:down"]
 description = "Stop this checkout's harness container"
-run = "node harness/bin/avr32-harness.js down"
+run = "node harness/bin/modulemu.js down"
 
 [tasks.perf]
 description = "Instruction counts of busy kria on the native backend"
 depends = ["build:native"]
-run = "node harness/bin/avr32-harness.js perf tests/perf/kria-busy.ts --artifact ansible.native"
+run = "node harness/bin/modulemu.js perf tests/perf/kria-busy.ts --artifact ansible.native"

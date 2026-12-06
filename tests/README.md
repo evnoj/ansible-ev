@@ -1,7 +1,7 @@
 # ansible tests
 
 End-to-end tests run the firmware in an emulator, through the TypeScript API of the
-[avr32-emulator-harness](../harness/README.md) submodule.
+[modulemu-harness](../harness/README.md) submodule.
 
 ```sh
 mise run test          # build what is needed, then run tests/e2e/*.test.ts
@@ -22,22 +22,18 @@ a few minutes.
 - `e2e/`: behavior tests (`node:test`). They connect a virtual grid or arc, press
   keys and buttons, send clocks to the inputs, and assert on CV/TR output logs,
   grid LEDs and the preset JSON. Add tests here when changing behavior.
-- `e2e/tt.test.ts` also runs ansible in a rack with an emulated teletype, linked over
-  i2c. The teletype firmware comes from the `teletype/` submodule.
+- `e2e/tt.test.ts`: ansible as teletype's i2c follower, with the harness sending what
+  teletype would.
 - `e2e/i2c-realistic.test.ts` runs racks whose i2c bus behaves like the wire
-  (`{ i2c: "realistic" }`, see the harness README and `harness/avr32emu/I2C.md`):
-  byte timing, clock stretching, a general call, two ansibles at one address,
-  NACKs, stuck lines, and two leaders arbitrating, including ansible as a
-  leader next to teletype. It needs the real firmware's TWI driver, so it only
-  runs under `mise run test:avr32`; on the native backend one test checks that
-  the mode is refused. Tests marked "(finding)" assert what the firmware does
-  today where that is a bug (`harness/avr32emu/BUGS.md`, "i2c"); the `todo`
-  next to them says what it should do.
-- `e2e/i2c-whimsical.test.ts` runs ansible as an i2c leader with a real Just
-  Friends: the vendor image on the harness's model of its board. It is skipped
-  unless `build/harness/justfriends.elf` exists; that artifact is packed from
-  the image by `harness/tools/pack-arm-image.mjs` (`harness/armemu/README.md`),
-  which this repo does not do because it does not hold the image.
+  (`{ i2c: "realistic" }`, see the harness README and `harness/rack/I2C.md`):
+  the harness as leader, a general call, two ansibles at one address. It needs
+  the real firmware's TWI driver, so it only runs under `mise run test:avr32`; on
+  the native backend one test checks that the mode is refused.
+- Tests of ansible together with other modules' firmware (teletype, Just Friends,
+  W/) are not here: they live in the `modulemu-tests` repo, which builds this
+  firmware with its own copy of the harness (`make harness-native harness-elf
+  HARNESS_DIR=... HARNESS_ARTIFACTS=...`). Tests here need only ansible; another
+  device on the bus is the harness's leader or a canned follower (`iiResponse`).
 - `perf/`: scenarios for `mise run perf`, which reports deterministic instruction
   counts on the native backend.
 
@@ -47,21 +43,18 @@ The harness runs built firmware and never builds it. This repo builds what the
 harness needs into `build/harness/` (gitignored), with make so that rebuilds are
 incremental, and the tests expect to find it there:
 
-- `ansible.native`, `teletype.native`: each firmware compiled for Linux against the
-  harness's mock hardware (`make harness-native`, `make harness-teletype-native`;
-  rules from `harness/harness.mk`). Both are built with this repo's harness, so
-  they match the daemon that runs them.
-- `ansible.elf`, `teletype.elf`: the real AVR32 firmware, the same builds you flash
-  (`make harness-elf`, which runs `src/Makefile` in the toolchain container, and
-  `make harness-teletype-elf`, which runs teletype's own makefile).
+- `ansible.native`: the firmware compiled for Linux against the harness's mock
+  hardware (`make harness-native`; rules from `harness/harness.mk`).
+- `ansible.elf`: the real AVR32 firmware, the same build you flash
+  (`make harness-elf`, which runs `src/Makefile` in the toolchain container).
 - `.image`: the id of the harness image (`make harness-image`).
 
 The mise tasks wrap those targets:
 
-- `mise run test`: build the native binaries and run the tests on them. About a
+- `mise run test`: build the native binary and run the tests on it. Under a
   minute. Use while iterating.
-- `mise run test:avr32`: build the ELFs and run the same tests on the real
-  binaries. A few minutes. Use to confirm.
+- `mise run test:avr32`: build the ELF and run the same tests on the real
+  binary. A few minutes. Use to confirm.
 - `mise run build`: build all artifacts without testing.
 - `mise run harness -- ARGS`: the harness CLI, e.g.
   `mise run harness -- start ansible`.
@@ -69,12 +62,11 @@ The mise tasks wrap those targets:
 - `mise run perf`: instruction counts for `perf/kria-busy.ts`.
 
 To run a subset, call node directly once the artifacts exist:
-`node --test tests/e2e/kria.test.ts` (add `AVR32_HARNESS_BACKEND=avr32` for the real
+`node --test tests/e2e/kria.test.ts` (add `MODULEMU_BACKEND=avr32` for the real
 binary).
 
 `mise run setup:submodules`, which the build tasks depend on, checks out
-`libavr32`, `harness`, `teletype` and teletype's own `libavr32`. It leaves
-teletype's nested copy of the harness alone, since this repo's is the one used.
+`libavr32` and `harness` if they are not checked out yet.
 
 ## Two emulators
 
@@ -125,13 +117,6 @@ $H log --type tr             # timestamped TR edges
 $H grid show                 # LED levels
 $H preset-dump               # all app state as preset JSON
 $H stop
-
-# ansible and teletype on one i2c bus
-$H start teletype --name tt --rack case
-$H start ansible --name ans --rack case
-$H run -i tt "CV 5 V 3"      # teletype sets ansible's CV 1
-$H state -i ans
-$H stop -r case
 ```
 
 For anything with loops or waits, write a short TypeScript file against the same
