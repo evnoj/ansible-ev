@@ -121,6 +121,53 @@ describe("ansible leading Just Friends", { skip }, () => {
     assert.ok(toPoly.indexOf("6 1") < toPoly.indexOf(FREE.join(" ")), "after JF.MODE 1");
   });
 
+  // Note-ons go out from the main loop and note-offs from the timer interrupt,
+  // through a driver made for one caller. When the interrupt fell inside the
+  // main loop's send, a message was replaced by a second copy of the other one,
+  // or a step went out 3 to 6 ms late with messages missing. It takes the right
+  // few instructions, so: four tracks, where the first note-offs are due while
+  // the last note-ons are still going out. The step length is one at which this
+  // run, which is the same every time, hit it before the fix.
+  test("four tracks at speed: every note goes out once and on time", { skip: !avr32 && "avr32 backend only" }, async () => {
+    const STEPS = 60, PERIOD = 43;
+    const hex = (a: number[]) => a.map((v) => v.toString(16).padStart(2, "0")).join("");
+    const preset = await (await ansible()).presetDump();
+    preset.meta.followers[0].active = true;
+    for (const pr of preset.apps.kria.presets)
+      for (const p of pr.patterns ?? pr.p)
+        (p.tracks ?? p.t).forEach((t: any, i: number) => {
+          t.tr = hex(Array(16).fill(1));
+          t.note = hex(Array.from({ length: 16 }, (_, s) => (s * (i + 1) + i) % 7));
+        });
+    const r = await rack([{ module: "ansible", preset }, { module: "justfriends" }], { i2c: "realistic" });
+    const [ans, jf] = r.instances as [AnsibleInstance, JustFriendsInstance];
+    assert.ok(await jf.iiWrite(JF, [JF_MODE, 1]));
+    await jf.switches({ speed: "sound" });
+    await ans.grid.connect();
+    await r.advance(300);
+    await ans.patchIn1(true);
+    await r.advance(300);
+    const mark = await r.i2cMark();
+    for (let i = 0; i < STEPS; i++) {
+      await ans.trigger(1, { ms: 5 });
+      await r.advance(PERIOD - 5);
+    }
+    await r.advance(60);
+    const notes = (await r.i2cTransfers(mark)).filter((t) => t.addr === JF && t.data[0] === 9);
+    const on = (t: { data: number[] }) => !!(t.data[3] || t.data[4]);
+    const steps: (typeof notes)[] = [];
+    for (const t of notes) {
+      const s = steps[steps.length - 1];
+      if (s && t.start - s[0].start < 20000) s.push(t);
+      else steps.push([t]);
+    }
+    const late = steps.map((s) => s.filter(on)).filter((ons) => ons.length && ons[ons.length - 1].start - ons[0].start > 2000);
+    assert.deepEqual(
+      { steps: steps.length, ons: notes.filter(on).length, offs: notes.length - notes.filter(on).length, late: late.length, shortSteps: steps.filter((s) => s.filter(on).length !== 4).length },
+      { steps: STEPS, ons: 4 * STEPS, offs: 4 * STEPS, late: 0, shortSteps: 0 },
+    );
+  });
+
   test("on a realistic bus Just Friends answers ansible's driver", { skip: !avr32 && "avr32 backend only" }, async () => {
     const { bus, ans, jf } = await start("realistic");
     const mark = await bus.i2cMark();

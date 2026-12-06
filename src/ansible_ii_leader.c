@@ -4,6 +4,27 @@
 #include "ansible_ii_leader.h"
 #include "main.h"
 #include "music.h"
+#include "interrupt.h"
+
+#ifndef cpu_irq_level_is_enabled // a build without interrupts
+#define cpu_irq_level_is_enabled(level) true
+#endif
+
+// Messages go out from the main loop (a clock step) and from the timer
+// interrupt (the end of a note, a ratchet). The driver below takes one caller
+// at a time: a timer interrupt arriving while the main loop was setting a
+// message up either sent its own in that one's place, or waited 2.75 ms on a
+// transfer that had not begun and then dropped what it had to send. So the
+// timer interrupt (level 2) is held off while the main loop sends, about
+// 0.15 ms. The TWI interrupt (level 3) stays on: it carries the transfer.
+// Called from the timer interrupt, level 2 is masked already and stays so.
+static int leader_tx(uint8_t addr, uint8_t* data, uint8_t length) {
+	bool from_main = cpu_irq_level_is_enabled(2);
+	cpu_irq_disable_level(2);
+	int status = i2c_leader_tx(addr, data, length);
+	if (from_main) cpu_irq_enable_level(2);
+	return status;
+}
 
 static uint16_t aux_to_vel(uint16_t aux) {
 	// map from 1-320 range of duration param to V 0.5 - V 5 for velocity control
@@ -21,7 +42,7 @@ static uint16_t jf_held_pitch[JF_TRACKS];
 // Just Friends only takes it while its own ii mode (JF.MODE) is on.
 static void jf_free_voices(i2c_follower_t* follower) {
 	uint8_t d[6] = { JF_VOX, 0, 0, 0, 0, 0 };
-	i2c_leader_tx(follower->addr, d, 6);
+	leader_tx(follower->addr, d, 6);
 	for (uint8_t i = 0; i < JF_TRACKS; i++) jf_held[i] = false;
 }
 
@@ -35,18 +56,18 @@ static void ii_init_jf(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 		d[1] = 0;
 		d[2] = 16384 >> 8;
 		d[3] = 16834 & 0xFF;
-		i2c_leader_tx(follower->addr, d, 3);
+		leader_tx(follower->addr, d, 3);
 
 		// clear all triggers to avoid hanging notes in SUSTAIN
 		d[0] = JF_TR;
 		d[1] = 0;
 		d[2] = 0;
-		i2c_leader_tx(follower->addr, d, 3);
+		leader_tx(follower->addr, d, 3);
 	}
 
 	d[0] = JF_MODE;
 	d[1] = state;
-	i2c_leader_tx(follower->addr, d, 2);
+	leader_tx(follower->addr, d, 2);
 
 	// called once per track; once is enough
 	if (state && track == 0) jf_free_voices(follower);
@@ -62,7 +83,7 @@ static void jf_release(i2c_follower_t* follower, uint8_t track) {
 	if (track >= JF_TRACKS || !jf_held[track]) return;
 	uint16_t pitch = jf_held_pitch[track];
 	uint8_t d[5] = { JF_NOTE, pitch >> 8, pitch & 0xFF, 0, 0 };
-	if (i2c_leader_tx(follower->addr, d, 5) == 0) jf_held[track] = false;
+	if (leader_tx(follower->addr, d, 5) == 0) jf_held[track] = false;
 }
 
 static void ii_tr_jf(i2c_follower_t* follower, uint8_t track, uint8_t state) {
@@ -78,7 +99,7 @@ static void ii_tr_jf(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 		d[2] = pitch & 0xFF;
 		d[3] = vel >> 8;
 		d[4] = vel & 0xFF;
-		if (i2c_leader_tx(follower->addr, d, 5) == 0 && track < JF_TRACKS) {
+		if (leader_tx(follower->addr, d, 5) == 0 && track < JF_TRACKS) {
 			jf_held_pitch[track] = pitch;
 			jf_held[track] = true;
 		}
@@ -118,7 +139,7 @@ static void ii_tr_jf(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 		l = 3;
 	}
 	if (l > 0) {
-		i2c_leader_tx(follower->addr, d, l);
+		leader_tx(follower->addr, d, l);
 	}
 }
 
@@ -129,7 +150,7 @@ static void ii_mute_jf(i2c_follower_t* follower, uint8_t track, uint8_t mode) {
 	d[0] = JF_TR;
 	d[1] = 0;
 	d[2] = 0;
-	i2c_leader_tx(follower->addr, d, 3);
+	leader_tx(follower->addr, d, 3);
 }
 
 static void ii_mode_jf(i2c_follower_t* follower, uint8_t track, uint8_t mode) {
@@ -144,20 +165,20 @@ static void ii_mode_jf(i2c_follower_t* follower, uint8_t track, uint8_t mode) {
 
 		d[0] = JF_MODE;
 		d[1] = 0;
-		i2c_leader_tx(follower->addr, d, 2);
+		leader_tx(follower->addr, d, 2);
 
 		// clear all triggers to avoid hanging notes in SUSTAIN
 		d[0] = JF_TR;
 		d[1] = 0;
 		d[2] = 0;
 		d[3] = 0;
-		i2c_leader_tx(follower->addr, d, 3);
+		leader_tx(follower->addr, d, 3);
 	}
 	else
 	{
 		d[0] = JF_MODE;
 		d[1] = 1;
-		i2c_leader_tx(follower->addr, d, 2);
+		leader_tx(follower->addr, d, 2);
 
 		if (changed) jf_free_voices(follower);
 	}
@@ -176,7 +197,7 @@ static void ii_octave_jf(i2c_follower_t* follower, uint8_t track, int8_t octave)
 	}
 
 	uint8_t d[] = { JF_SHIFT, shift >> 8, shift & 0xFF };
-	i2c_leader_tx(follower->addr, d, 3);
+	leader_tx(follower->addr, d, 3);
 }
 
 static void ii_init_txo(i2c_follower_t* follower, uint8_t track, uint8_t state) {
@@ -187,19 +208,19 @@ static void ii_init_txo(i2c_follower_t* follower, uint8_t track, uint8_t state) 
 		d[1] = track;
 		d[2] = 0;
 		d[3] = 0;
-		i2c_leader_tx(follower->addr, d, 4);
+		leader_tx(follower->addr, d, 4);
 
 		d[0] = 0x40; // TO_OSC
 		d[1] = track;
 		d[2] = 0;
 		d[3] = 0;
-		i2c_leader_tx(follower->addr, d, 4);
+		leader_tx(follower->addr, d, 4);
 
 		d[0] = 0x10; // TO_CV
 		d[1] = track;
 		d[2] = 0;
 		d[3] = 0;
-		i2c_leader_tx(follower->addr, d, 4);
+		leader_tx(follower->addr, d, 4);
 	}
 }
 
@@ -215,19 +236,19 @@ static void ii_mode_txo(i2c_follower_t* follower, uint8_t track, uint8_t mode) {
 			d[1] = track;
 			d[2] = 0;
 			d[3] = 1;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 
 			d[0] = 0x15; // TO_CV_OFF
 			d[1] = track;
 			d[2] = 0;
 			d[3] = 0;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 
 			d[0] = 0x10; // TO_CV
 			d[1] = track;
 			d[2] = 8192 >> 8;
 			d[3] = 8192 & 0xFF;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 			break;
 		}
 		case 1: { // gate/cv
@@ -235,19 +256,19 @@ static void ii_mode_txo(i2c_follower_t* follower, uint8_t track, uint8_t mode) {
 			d[1] = track;
 			d[2] = 0;
 			d[3] = 0;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 
 			d[0] = 0x40; // TO_OSC
 			d[1] = track;
 			d[2] = 0;
 			d[3] = 0;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 
 			d[0] = 0x10; // TO_CV
 			d[1] = track;
 			d[2] = 0;
 			d[3] = 0;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 			break;
 		}
 		case 2: { // non-enveloped oscillators
@@ -255,19 +276,19 @@ static void ii_mode_txo(i2c_follower_t* follower, uint8_t track, uint8_t mode) {
 			d[1] = track;
 			d[2] = 0;
 			d[3] = 0;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 
 			d[0] = 0x15; // TO_CV_OFF
 			d[1] = track;
 			d[2] = 0;
 			d[3] = 0;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 
 			d[0] = 0x10; // TO_CV
 			d[1] = track;
 			d[2] = 8192 >> 8;
 			d[3] = 8192 & 0xFF;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 			break;
 		}
 		default: return;
@@ -298,7 +319,7 @@ static void ii_octave_txo(i2c_follower_t* follower, uint8_t track, int8_t octave
 			};
 			for (uint8_t i = 0; i < 4; i++) {
 				d[1] = i;
-				i2c_leader_tx(follower->addr, d, 4);
+				leader_tx(follower->addr, d, 4);
 			}
 			break;
 		}
@@ -318,7 +339,7 @@ static void ii_tr_txo(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 			d[1] = track;
 			d[2] = 0;
 			d[3] = state;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 			break;
 		}
 		case 1: { // gate/cv
@@ -326,7 +347,7 @@ static void ii_tr_txo(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 			d[1] = track;
 			d[2] = 0;
 			d[3] = state;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 			break;
 		}
 		case 2: { // non-enveloped oscillator, use gate from ansible gate output
@@ -352,7 +373,7 @@ static void ii_cv_txo(i2c_follower_t* follower, uint8_t track, uint16_t dac_valu
 			d[1] = track;
 			d[2] = dac_value >> 8;
 			d[3] = dac_value & 0xFF;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 			break;
 		}
 		case 1: { // gate/cv
@@ -360,7 +381,7 @@ static void ii_cv_txo(i2c_follower_t* follower, uint8_t track, uint16_t dac_valu
 			d[1] = track;
 			d[2] = dac_value >> 8;
 			d[3] = dac_value & 0xFF;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 			break;
 		}
 		case 2: { // non-enveloped oscillator
@@ -369,7 +390,7 @@ static void ii_cv_txo(i2c_follower_t* follower, uint8_t track, uint16_t dac_valu
 			d[1] = track;
 			d[2] = dac_value >> 8;
 			d[3] = dac_value & 0xFF;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 			break;
 		}
 		default: return;
@@ -385,7 +406,7 @@ static void ii_slew_txo(i2c_follower_t* follower, uint8_t track, uint16_t slew) 
 			d[1] = track;
 			d[2] = slew >> 8;
 			d[3] = slew & 0xFF;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 			break;
 		}
 		case 1: { // gate/cv
@@ -393,7 +414,7 @@ static void ii_slew_txo(i2c_follower_t* follower, uint8_t track, uint16_t slew) 
 			d[1] = track;
 			d[2] = slew >> 8;
 			d[3] = slew & 0xFF;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 			break;
 		}
 		case 2: { // non-enveloped oscillator
@@ -401,7 +422,7 @@ static void ii_slew_txo(i2c_follower_t* follower, uint8_t track, uint16_t slew) 
 			d[1] = track;
 			d[2] = slew >> 8;
 			d[3] = slew & 0xFF;
-			i2c_leader_tx(follower->addr, d, 4);
+			leader_tx(follower->addr, d, 4);
 			break;
 		}
 		default: return;
@@ -423,15 +444,15 @@ static void ii_tr_disting_ex(i2c_follower_t* follower, uint8_t track, uint8_t st
 			if (state) {
 				d[0] = 0x56;
 				d[1] = note;
-				i2c_leader_tx(follower->addr, d, 2);
+				leader_tx(follower->addr, d, 2);
 				d[0] = 0x55;
 				d[2] = 0x40;
 				d[3] = 0;
-				i2c_leader_tx(follower->addr, d, 4);
+				leader_tx(follower->addr, d, 4);
 			} else {
 				d[0] = 0x56;
 				d[1] = note;
-				i2c_leader_tx(follower->addr, d, 2);
+				leader_tx(follower->addr, d, 2);
 			}
 			break;
 
@@ -441,11 +462,11 @@ static void ii_tr_disting_ex(i2c_follower_t* follower, uint8_t track, uint8_t st
 				d[1] = track;
 				d[2] = 0x40;
 				d[3] = 0;
-				i2c_leader_tx(follower->addr, d, 4);
+				leader_tx(follower->addr, d, 4);
 			} else {
 				d[0] = 0x53;
 				d[1] = track;
-				i2c_leader_tx(follower->addr, d, 2);
+				leader_tx(follower->addr, d, 2);
 			}
 			break;
 
@@ -456,13 +477,13 @@ static void ii_tr_disting_ex(i2c_follower_t* follower, uint8_t track, uint8_t st
 				d[1] = 0x90;
 				d[2] = note;
 				d[3] = 80;
-				i2c_leader_tx(follower->addr, d, 4);
+				leader_tx(follower->addr, d, 4);
 			} else {
 				d[0] = 0x4F;
 				d[1] = 0x80;
 				d[2] = note;
 				d[3] = 0;
-				i2c_leader_tx(follower->addr, d, 4);
+				leader_tx(follower->addr, d, 4);
 			}
 			break;
 		case 3: // MIDI channels 1-4
@@ -472,13 +493,13 @@ static void ii_tr_disting_ex(i2c_follower_t* follower, uint8_t track, uint8_t st
 				d[1] = 0x90 + track;
 				d[2] = note;
 				d[3] = 80;
-				i2c_leader_tx(follower->addr, d, 4);
+				leader_tx(follower->addr, d, 4);
 			} else {
 				d[0] = 0x4F;
 				d[1] = 0x80 + track;
 				d[2] = note;
 				d[3] = 0;
-				i2c_leader_tx(follower->addr, d, 4);
+				leader_tx(follower->addr, d, 4);
 			}
 			break;
 		default: return;
@@ -491,7 +512,7 @@ static void ii_mute_disting_ex(i2c_follower_t* follower, uint8_t track, uint8_t 
 	}
     
     uint8_t d[1] = { 0x57 };
-    i2c_leader_tx(follower->addr, d, 1);
+    leader_tx(follower->addr, d, 1);
 }
 
 static void ii_cv_disting_ex(i2c_follower_t* follower, uint8_t track, uint16_t dac_value) {
@@ -507,11 +528,11 @@ static void ii_cv_disting_ex(i2c_follower_t* follower, uint8_t track, uint16_t d
 		if (note < 0) note = 0; else if (note > 127) note = 127;
 		d[0] = 0x54;
 		d[1] = note;
-		i2c_leader_tx(follower->addr, d, 4);
+		leader_tx(follower->addr, d, 4);
 	} else if (follower->active_mode == 1) {
 		d[0] = 0x51;
 		d[1] = track;
-		i2c_leader_tx(follower->addr, d, 4);
+		leader_tx(follower->addr, d, 4);
 	}
 }
 
@@ -525,18 +546,18 @@ static void ii_init_wsyn(i2c_follower_t* follower, uint8_t track, uint8_t state)
 		d[1] = 0;
 		d[2] = 0;
 		d[3] = 0;
-		i2c_leader_tx(follower->addr, d, 4);
+		leader_tx(follower->addr, d, 4);
 
 		// restore sustain mode for other ii leaders
 		d[0] = WS_S_AR_MODE;
 		d[1] = 0;
-		i2c_leader_tx(follower->addr, d, 2);
+		leader_tx(follower->addr, d, 2);
 	}
 	else
 	{
 		d[0] = WS_S_AR_MODE;
 		d[1] = 1;
-		i2c_leader_tx(follower->addr, d, 2);
+		leader_tx(follower->addr, d, 2);
 	}
 }
 
@@ -591,7 +612,7 @@ static void ii_tr_wsyn(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 		}
 	}
 	if (l > 0) {
-		i2c_leader_tx(follower->addr, d, l);
+		leader_tx(follower->addr, d, l);
 	}
 }
 
@@ -608,7 +629,7 @@ static void ii_mute_wsyn(i2c_follower_t* follower, uint8_t track, uint8_t mode) 
 	d[1] = 0;
 	d[2] = 0;
 	d[3] = 0;
-	i2c_leader_tx(follower->addr, d, 4);
+	leader_tx(follower->addr, d, 4);
 }
 
 static void ii_cv_wsyn(i2c_follower_t* follower, uint8_t track, uint16_t dac_value) {
@@ -617,7 +638,7 @@ static void ii_cv_wsyn(i2c_follower_t* follower, uint8_t track, uint16_t dac_val
 	d[1] = track;
 	d[2] = dac_value >> 8;
 	d[3] = dac_value & 0xFF;
-	i2c_leader_tx(follower->addr, d, 4);
+	leader_tx(follower->addr, d, 4);
 }
 
 static void ii_mode_crow(i2c_follower_t* follower, uint8_t track, uint8_t mode) {
@@ -637,7 +658,7 @@ static void ii_tr_crow(i2c_follower_t* follower, uint8_t track, uint8_t state) {
 	d[4] = pitch & 0xFF;
 	d[5] = vel >> 8;
 	d[6] = vel & 0xFF;
-	i2c_leader_tx(follower->addr, d, 7);
+	leader_tx(follower->addr, d, 7);
 }
 
 static void ii_u8_nop(i2c_follower_t* follower, uint8_t track, uint8_t state) {
