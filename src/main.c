@@ -607,6 +607,20 @@ void reset_outputs(void) {
 	}
 }
 
+// libavr32's init_i2c_leader hands the TWI driver the 12 MHz crystal as the
+// peripheral clock, which really runs at 60 MHz, so the 100 kHz it asks for
+// comes out as 500 kHz: faster than i2c fast mode and the TWI allow. Lead the
+// bus at 400 kHz instead.
+#define II_LEADER_HZ 400000
+
+static void ii_leader_init(void) {
+	init_i2c_leader();
+#ifdef __AVR32__ // the test harness's native build has no TWI registers
+	uint32_t div = FPBA_HZ / (2 * II_LEADER_HZ) - 4;
+	AVR32_TWI.cwgr = (div << AVR32_TWI_CWGR_CHDIV_OFFSET) | (div << AVR32_TWI_CWGR_CLDIV_OFFSET);
+#endif
+}
+
 static void follower_on(uint8_t n) {
 	for (uint8_t i = 0; i < 4; i++) {
 		followers[n].ops->init(&followers[n], i, 1);
@@ -632,7 +646,7 @@ void toggle_follower(uint8_t n) {
 		}
 		print_dbg("\r\n> enter i2c leader mode");
 		leader_mode = true;
-		init_i2c_leader();
+		ii_leader_init();
 		follower_on(n);
 	}
 	else {
@@ -745,7 +759,7 @@ void load_flash_state(void) {
 				leader_mode = true;
 				// wait to allow for any i2c devices to fully initalise
 				delay_ms(1500);
-				init_i2c_leader();
+				ii_leader_init();
 			}
 			follower_on(i);
 		}

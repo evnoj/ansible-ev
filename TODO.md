@@ -72,18 +72,18 @@ index 2aef78c..7a81d7f 100644
 - Options: release held notes when the clock stops; or leave it and rely on Just Friends not
   stranding voices in transient (see just-friends-re `TODO.md`).
 
-## bus speed (undecided)
+## bus speed
 
 - `libavr32/src/init_common.c`, `init_i2c_leader`, passes `FOSC0` (12 MHz) as the
-  peripheral clock, which is 60 MHz. `TWI_SPEED` asks for 100 kHz; the bus runs at 500 kHz.
-  Teletype has the same line. In monome's libavr32 since at least 2016.
-- 500 kHz is outside I2C fast mode (clock low 1.0 us against a 1.3 us minimum; rise time
-  budget). Not shown to be the cause of anything; suspected for voices still dropping out on
-  hardware with W/ also on the bus.
-- Options: set the divider from ansible only (400 kHz costs about 0.03 ms per message;
-  100 kHz makes a note message 0.56 ms and four note-offs in the timer interrupt 2.4 ms, which
-  loses timer ticks), or fix libavr32 for every firmware.
-- As a test on a rack: 100 kHz once, to see whether the drop-outs stop.
+  peripheral clock, which is 60 MHz. `TWI_SPEED` asks for 100 kHz; that made the bus run at
+  500 kHz, outside I2C fast mode (clock low 1.0 us against a 1.3 us minimum; rise time
+  budget). Teletype has the same line. In monome's libavr32 since at least 2016.
+- Done here, in ansible only: `ii_leader_init` (`src/main.c`) sets the divider for 400 kHz
+  after libavr32's init. It costs about 0.03 ms per message. libavr32 itself is unchanged.
+- Not shown to be the cause of anything; it was suspected for voices still dropping out on
+  hardware with W/ also on the bus. To check on a rack: whether the drop-outs stop.
+- 100 kHz was not chosen: it makes a note message 0.56 ms and four note-offs in the timer
+  interrupt 2.4 ms, which loses timer ticks.
 
 ## a failed send is not retried
 
